@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>DZA Dictionary Reference Viewer</title>
+<style>
+  html, body {
+    margin: 0; height: 100%;
+    overflow: hidden; overscroll-behavior: none;
+    background: #111; font-family: sans-serif;
+  }
+  #viewer {
+    touch-action: none;
+    height: 100%;
+    display: flex; align-items: center; justify-content: center;
+  }
+  img {
+    max-width: 100%; max-height: 100%;
+    user-select: none; -webkit-user-drag: none;
+  }
+  #counter {
+    position: fixed; top: 10px; left: 50%;
+    transform: translateX(-50%);
+    color: #fff; background: rgba(0,0,0,0.5);
+    padding: 6px 14px; border-radius: 20px;
+    font-size: 13px; white-space: nowrap; z-index: 10;
+    max-width: 94vw; overflow: hidden; text-overflow: ellipsis;
+  }
+  #toast {
+    position: fixed; bottom: 90px; left: 50%;
+    transform: translateX(-50%);
+    background: rgba(109,74,255,0.9); color: #fff;
+    padding: 8px 18px; border-radius: 20px;
+    font-size: 14px; opacity: 0; transition: opacity 0.3s;
+    pointer-events: none; z-index: 30;
+  }
+  #navbar {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    background: rgba(20,20,20,0.95); color: #fff;
+    padding: 16px;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    display: flex; gap: 8px; align-items: center;
+    transform: translateY(110%);
+    transition: transform 0.3s ease; z-index: 20;
+  }
+  #navbar.open { transform: translateY(0); }
+  #navbar input {
+    flex: 1; min-width: 0;
+    padding: 10px; font-size: 18px;
+    border-radius: 6px; border: none;
+    background: #333; color: #fff;
+    -webkit-user-select: text;
+  }
+  #navbar button {
+    padding: 10px 14px; font-size: 18px;
+    border: none; border-radius: 6px;
+    background: #6d4aff; color: #fff;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+
+<div id="counter">Loading …</div>
+<div id="toast"></div>
+
+<div id="viewer">
+  <img id="card-image" alt="Attestation card (DZA)">
+</div>
+
+<div id="navbar">
+  <button id="prev-ref">◀</button>
+  <input id="vol-input" type="number" inputmode="numeric" placeholder="Vol.">
+  <input id="page-input" type="number" inputmode="numeric" placeholder="Page">
+  <input id="num-input" type="number" inputmode="numeric" placeholder="No.">
+  <button id="go-btn">Go</button>
+  <button id="next-ref">▶</button>
+</div>
+
+<script>
+// ---------- Configuration ----------
+// URL of the reference data JSON (host must send Access-Control-Allow-Origin
+// if the page and the JSON live on different domains).
+// A relative path like "references.json" also works for local testing.
+const DATA_URL = "https://raw.githubusercontent.com/oraec/dzaranges/refs/heads/main/wbranges.json";
+
+// ---------- Image URL calculation for all archive folders ----------
+// pid → zero-padded to 8 digits → block rounded down to a full 5000 →
+// /dza/<first two digits>/<zero-padded block>/<zero-padded pid>.gif
+function imageUrl(pid) {
+  const block = pid - (pid % 5000);
+  const paddedPid   = String(pid).padStart(8, '0');
+  const paddedBlock = String(block).padStart(8, '0');
+  return `https://aaew.bbaw.de/dza/${paddedBlock.substring(0, 2)}/${paddedBlock}/${paddedPid}.gif`;
+}
+
+// ---------- Reference index ----------
+// REF_LIST: array of objects { volume, page, number, zettel:[] }
+// Order = order in the JSON file.
+let REF_LIST = [];
+let rIdx = 0;   // index into REF_LIST
+let cIdx = 0;   // index into the card list of the current reference
+
+const img        = document.getElementById('card-image');
+const counter    = document.getElementById('counter');
+const navbar     = document.getElementById('navbar');
+const volInput  = document.getElementById('vol-input');
+const pageInput = document.getElementById('page-input');
+const numInput  = document.getElementById('num-input');
+const toast      = document.getElementById('toast');
+
+let toastTimer = null;
+function showToast(text) {
+  toast.textContent = text;
+  toast.style.opacity = 1;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.style.opacity = 0; }, 1600);
+}
+
+function showCard() {
+  if (!REF_LIST.length) return;
+  const ref = REF_LIST[rIdx];
+  const cards = ref.zettel;
+  cIdx = Math.max(0, Math.min(cards.length - 1, cIdx));
+  img.src = imageUrl(cards[cIdx]);
+  counter.textContent =
+    `DZA ${cards[cIdx]} · Wb ${ref.volume}, ${ref.page}.${ref.number} · Card ${cIdx + 1}/${cards.length}`;
+  history.replaceState(null, '',
+    `?volume=${ref.volume}&page=${ref.page}&number=${ref.number}`);
+}
+
+// ---------- Swipe detection ----------
+const SWIPE_THRESHOLD = 50;
+const ADVANCE_AT_END_OF_REF = false;   // true = auto-advance to next reference at end
+
+const viewer = document.getElementById('viewer');
+let startX = 0, startY = 0;
+
+viewer.addEventListener('touchstart', (e) => {
+  startX = e.touches[0].clientX;
+  startY = e.touches[0].clientY;
+}, { passive: true });
+
+viewer.addEventListener('touchend', (e) => {
+  const dx = e.changedTouches[0].clientX - startX;
+  const dy = e.changedTouches[0].clientY - startY;
+  if (Math.abs(dx) < SWIPE_THRESHOLD && Math.abs(dy) < SWIPE_THRESHOLD) return;
+
+  if (Math.abs(dx) > Math.abs(dy)) {
+    const cards = REF_LIST[rIdx].zettel;
+    if (dx < 0) {                          // swipe left = next card
+      if (cIdx < cards.length - 1) cIdx++;
+      else if (ADVANCE_AT_END_OF_REF && rIdx < REF_LIST.length - 1) { rIdx++; cIdx = 0; }
+      else showToast('End of reference reached');
+    } else {                               // swipe right = previous card
+      if (cIdx > 0) cIdx--;
+      else showToast('Start of reference');
+    }
+    showCard();
+  } else {
+    navbar.classList.toggle('open', dy < 0);
+  }
+}, { passive: true });
+
+// Close navbar by swiping down on it
+navbar.addEventListener('touchstart', (e) => {
+  startX = e.touches[0].clientX;
+  startY = e.touches[0].clientY;
+}, { passive: true });
+navbar.addEventListener('touchend', (e) => {
+  const dy = e.changedTouches[0].clientY - startY;
+  const dx = e.changedTouches[0].clientX - startX;
+  if (dy > SWIPE_THRESHOLD && Math.abs(dx) < SWIPE_THRESHOLD) navbar.classList.remove('open');
+}, { passive: true });
+
+// ---------- Reference navigation & direct search ----------
+function jumpToIndex(i) {
+  if (i < 0 || i >= REF_LIST.length) return;
+  rIdx = i;
+  cIdx = 0;
+  showCard();
+}
+
+function jumpToReference(vol, page, number) {
+  // exact match on all three fields
+  const i = REF_LIST.findIndex(r =>
+    r.volume === vol && r.page === page && r.number === number);
+  if (i === -1) {
+    showToast(`Wb ${vol}, ${page}.${number} not found`);
+    return;
+  }
+  jumpToIndex(i);
+  navbar.classList.remove('open');
+}
+
+document.getElementById('prev-ref').addEventListener('click', () => {
+  if (rIdx > 0) { jumpToIndex(rIdx - 1); }
+  else showToast('First reference');
+});
+document.getElementById('next-ref').addEventListener('click', () => {
+  if (rIdx < REF_LIST.length - 1) { jumpToIndex(rIdx + 1); }
+  else showToast('Last reference');
+});
+
+function submitSearch() {
+  const vol   = parseInt(volInput.value, 10);
+  const page  = parseInt(pageInput.value, 10);
+  const num   = parseInt(numInput.value, 10);
+  if (isNaN(vol) || isNaN(page) || isNaN(num)) {
+    showToast('Please enter volume, page and number');
+    return;
+  }
+  jumpToReference(vol, page, num);
+}
+document.getElementById('go-btn').addEventListener('click', submitSearch);
+
+// Enter in any of the three fields triggers the search, moving focus
+// to the next field when the earlier ones are still empty is not
+// necessary here – the Go button handles missing fields with a hint.
+[volInput, pageInput, numInput].forEach(el => {
+  el.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitSearch(); });
+});
+
+// ---------- Keyboard (desktop testing) ----------
+document.addEventListener('keydown', (e) => {
+  if (!REF_LIST.length) return;
+  if (e.key === 'ArrowRight') { cIdx++; showCard(); }
+  if (e.key === 'ArrowLeft')  { cIdx--; showCard(); }
+  if (e.key === 'ArrowUp')    navbar.classList.add('open');
+  if (e.key === 'ArrowDown')  navbar.classList.remove('open');
+  if (e.key === 'PageDown')   { if (rIdx < REF_LIST.length - 1) jumpToIndex(rIdx + 1); }
+  if (e.key === 'PageUp')     { if (rIdx > 0) jumpToIndex(rIdx - 1); }
+});
+
+// ---------- Load data and start ----------
+async function init() {
+  counter.textContent = 'Loading reference data …';
+  try {
+    const res = await fetch(DATA_URL);
+    if (!res.ok) throw new Error('HTTP status ' + res.status);
+    REF_LIST = await res.json();
+  } catch (err) {
+    counter.textContent = 'Error loading data';
+    showToast('Fetch failed: ' + err.message +
+              ' (check the CORS header on the host)');
+    return;
+  }
+  // --- deep link: ?volume=<n>&page=<n>&number=<n> ---
+  const params = new URLSearchParams(location.search);
+  const vol  = parseInt(params.get('volume'), 10);
+  const page = parseInt(params.get('page'), 10);
+  const num  = parseInt(params.get('number'), 10);
+  if (!isNaN(vol) && !isNaN(page) && !isNaN(num)) {
+    jumpToReference(vol, page, num);   // toast + start at reference 1 if not found
+  } else {
+    showCard();
+  }
+}
+init();
+</script>
+</body>
+</html>

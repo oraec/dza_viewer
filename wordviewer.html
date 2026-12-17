@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>DZA Word Viewer</title>
+<style>
+  html, body {
+    margin: 0; height: 100%;
+    overflow: hidden; overscroll-behavior: none;
+    background: #111; font-family: sans-serif;
+  }
+  #viewer {
+    touch-action: none;
+    height: 100%;
+    display: flex; align-items: center; justify-content: center;
+  }
+  img {
+    max-width: 100%; max-height: 100%;
+    user-select: none; -webkit-user-drag: none;
+  }
+  #counter {
+    position: fixed; top: 10px; left: 50%;
+    transform: translateX(-50%);
+    color: #fff; background: rgba(0,0,0,0.5);
+    padding: 6px 14px; border-radius: 20px;
+    font-size: 13px; white-space: nowrap; z-index: 10;
+    max-width: 94vw; overflow: hidden; text-overflow: ellipsis;
+  }
+  #toast {
+    position: fixed; bottom: 90px; left: 50%;
+    transform: translateX(-50%);
+    background: rgba(109,74,255,0.9); color: #fff;
+    padding: 8px 18px; border-radius: 20px;
+    font-size: 14px; opacity: 0; transition: opacity 0.3s;
+    pointer-events: none; z-index: 30;
+  }
+  #navbar {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    background: rgba(20,20,20,0.95); color: #fff;
+    padding: 16px;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    display: flex; gap: 8px; align-items: center;
+    transform: translateY(110%);
+    transition: transform 0.3s ease; z-index: 20;
+  }
+  #navbar.open { transform: translateY(0); }
+  #navbar input {
+    flex: 2; min-width: 0;
+    padding: 10px; font-size: 18px;
+    border-radius: 6px; border: none;
+    background: #333; color: #fff;
+    -webkit-user-select: text;
+  }
+  #navbar button {
+    padding: 10px 14px; font-size: 18px;
+    border: none; border-radius: 6px;
+    background: #6d4aff; color: #fff;
+    white-space: nowrap;
+  }
+  #alphabet-panel {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    background: rgba(20,20,20,0.97); color: #fff;
+    padding: 12px;
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+    display: none;
+    flex-wrap: wrap; gap: 6px;
+    max-height: 40vh; overflow-y: auto;
+    z-index: 25;
+  }
+  #alphabet-panel.open { display: flex; }
+  #alphabet-panel button {
+    min-width: 44px; padding: 10px 8px;
+    font-size: 18px;
+    border: none; border-radius: 6px;
+    background: #333; color: #fff;
+  }
+  #alphabet-panel button:active { background: #6d4aff; }
+</style>
+</head>
+<body>
+
+<div id="counter">Loading …</div>
+<div id="toast"></div>
+
+<div id="viewer">
+  <img id="card-image" alt="Attestation card (DZA)">
+</div>
+
+<div id="navbar">
+  <button id="prev-word">◀</button>
+  <input id="search-input" type="text" placeholder="ID, lemma or translation">
+  <button id="go-btn">Go</button>
+  <button id="alphabet-btn">A–Z</button>
+  <button id="next-word">▶</button>
+</div>
+
+<div id="alphabet-panel"></div>
+
+<script>
+// ---------- Configuration ----------
+// URL of the word data JSON (host must send Access-Control-Allow-Origin
+// if the page and the JSON live on different domains).
+// A relative path like "ranges.json" also works for local testing.
+const DATA_URL = "https://raw.githubusercontent.com/oraec/dzaranges/refs/heads/main/wikidataranges.json";
+
+// ---------- Image URL calculation for all archive folders ----------
+// pid → zero-padded to 8 digits → block rounded down to a full 5000 →
+// /dza/<first two digits>/<zero-padded block>/<zero-padded pid>.gif
+function imageUrl(pid) {
+  const block = pid - (pid % 5000);
+  const paddedPid   = String(pid).padStart(8, '0');
+  const paddedBlock = String(block).padStart(8, '0');
+  return `https://aaew.bbaw.de/dza/${paddedBlock.substring(0, 2)}/${paddedBlock}/${paddedPid}.gif`;
+}
+
+// ---------- Word index ----------
+// WORD_LIST: array of objects { wikidata, lemma:[], sense:[], zettel:[] }
+// Order = order in the JSON file (sorted alphabetically by you).
+let WORD_LIST = [];
+let letterIndex = [];   // [{ char, idx }] idx = first word starting with this character
+let wIdx = 0;   // index into WORD_LIST
+let cIdx = 0;   // index into the card list of the current word
+
+const img           = document.getElementById('card-image');
+const counter       = document.getElementById('counter');
+const navbar        = document.getElementById('navbar');
+const searchInput   = document.getElementById('search-input');
+const toast         = document.getElementById('toast');
+const alphabetPanel = document.getElementById('alphabet-panel');
+
+let toastTimer = null;
+function showToast(text) {
+  toast.textContent = text;
+  toast.style.opacity = 1;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.style.opacity = 0; }, 1600);
+}
+
+function showCard() {
+  if (!WORD_LIST.length) return;
+  const w = WORD_LIST[wIdx];
+  const cards = w.zettel;
+  cIdx = Math.max(0, Math.min(cards.length - 1, cIdx));
+  img.src = imageUrl(cards[cIdx]);
+  const lemma = w.lemma.join(' / ');
+  const sense = w.sense.join(' / ');
+  counter.textContent =
+    `DZA ${cards[cIdx]} · ${lemma}, “${sense}” (${w.wikidata}) · Card ${cIdx + 1}/${cards.length}`;
+}
+
+// ---------- Swipe detection ----------
+const SWIPE_THRESHOLD = 50;
+const ADVANCE_AT_END_OF_WORD = false;   // true = auto-advance to next word at end of word
+
+const viewer = document.getElementById('viewer');
+let startX = 0, startY = 0;
+
+viewer.addEventListener('touchstart', (e) => {
+  startX = e.touches[0].clientX;
+  startY = e.touches[0].clientY;
+}, { passive: true });
+
+viewer.addEventListener('touchend', (e) => {
+  const dx = e.changedTouches[0].clientX - startX;
+  const dy = e.changedTouches[0].clientY - startY;
+  if (Math.abs(dx) < SWIPE_THRESHOLD && Math.abs(dy) < SWIPE_THRESHOLD) return;
+
+  if (Math.abs(dx) > Math.abs(dy)) {
+    const cards = WORD_LIST[wIdx].zettel;
+    if (dx < 0) {                          // swipe left = next card
+      if (cIdx < cards.length - 1) cIdx++;
+      else if (ADVANCE_AT_END_OF_WORD && wIdx < WORD_LIST.length - 1) { wIdx++; cIdx = 0; }
+      else showToast('End of word reached');
+    } else {                               // swipe right = previous card
+      if (cIdx > 0) cIdx--;
+      else showToast('Start of word');
+    }
+    showCard();
+  } else {
+    navbar.classList.toggle('open', dy < 0);
+  }
+}, { passive: true });
+
+// Close navbar by swiping down on it
+navbar.addEventListener('touchstart', (e) => {
+  startX = e.touches[0].clientX;
+  startY = e.touches[0].clientY;
+}, { passive: true });
+navbar.addEventListener('touchend', (e) => {
+  const dy = e.changedTouches[0].clientY - startY;
+  const dx = e.changedTouches[0].clientX - startX;
+  if (dy > SWIPE_THRESHOLD && Math.abs(dx) < SWIPE_THRESHOLD) navbar.classList.remove('open');
+}, { passive: true });
+
+// ---------- Word navigation & direct search ----------
+function jumpToIndex(i) {
+  if (i < 0 || i >= WORD_LIST.length) return;
+  wIdx = i;
+  cIdx = 0;
+  showCard();
+  history.replaceState(null, '', `?lemma=${encodeURIComponent(w.wikidata)}`);
+}
+
+function jumpToWord(query) {
+  const q = String(query).trim().toUpperCase();
+  if (!q) return;
+  // search exact match by Wikidata ID first, then by lemma, then by sense
+  let i = WORD_LIST.findIndex(w => w.wikidata.toUpperCase() === q);
+  if (i === -1) i = WORD_LIST.findIndex(w => w.lemma.some(l => l.toUpperCase() === q));
+  if (i === -1) i = WORD_LIST.findIndex(w => w.sense.some(s => s.toUpperCase() === q));
+  if (i === -1) {
+    showToast(`“${query}” not found`);
+    return;
+  }
+  jumpToIndex(i);
+  navbar.classList.remove('open');
+}
+
+document.getElementById('prev-word').addEventListener('click', () => {
+  if (wIdx > 0) { jumpToIndex(wIdx - 1); }
+  else showToast('First word');
+});
+document.getElementById('next-word').addEventListener('click', () => {
+  if (wIdx < WORD_LIST.length - 1) { jumpToIndex(wIdx + 1); }
+  else showToast('Last word');
+});
+
+function submitSearch() {
+  jumpToWord(searchInput.value);
+}
+document.getElementById('go-btn').addEventListener('click', submitSearch);
+searchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitSearch(); });
+
+// ---------- Alphabetical browsing ----------
+// One button per starting character of the (first) lemma; the button order
+// follows the order in the JSON (= your alphabetical sorting).
+function buildAlphabetBar() {
+  letterIndex = [];
+  WORD_LIST.forEach((w, i) => {
+    const first = (w.lemma[0] || '?').charAt(0).toUpperCase();
+    if (!letterIndex.some(b => b.char === first)) {
+      letterIndex.push({ char: first, idx: i });
+    }
+  });
+  alphabetPanel.innerHTML = '';
+  letterIndex.forEach(b => {
+    const btn = document.createElement('button');
+    btn.textContent = b.char;
+    btn.addEventListener('click', () => {
+      jumpToIndex(b.idx);
+      alphabetPanel.classList.remove('open');
+    });
+    alphabetPanel.appendChild(btn);
+  });
+}
+
+document.getElementById('alphabet-btn').addEventListener('click', () => {
+  alphabetPanel.classList.toggle('open');
+});
+
+// ---------- Keyboard (desktop testing) ----------
+document.addEventListener('keydown', (e) => {
+  if (!WORD_LIST.length) return;
+  if (e.key === 'ArrowRight') { cIdx++; showCard(); }
+  if (e.key === 'ArrowLeft')  { cIdx--; showCard(); }
+  if (e.key === 'ArrowUp')    navbar.classList.add('open');
+  if (e.key === 'ArrowDown')  navbar.classList.remove('open');
+  if (e.key === 'PageDown')   { if (wIdx < WORD_LIST.length - 1) jumpToIndex(wIdx + 1); }
+  if (e.key === 'PageUp')     { if (wIdx > 0) jumpToIndex(wIdx - 1); }
+});
+
+// ---------- Load data and start ----------
+async function init() {
+  counter.textContent = 'Loading word data …';
+  try {
+    const res = await fetch(DATA_URL);
+    if (!res.ok) throw new Error('HTTP status ' + res.status);
+    WORD_LIST = await res.json();
+  } catch (err) {
+    counter.textContent = 'Error loading data';
+    showToast('Fetch failed: ' + err.message +
+              ' (check the CORS header on the host)');
+    return;
+  }
+  buildAlphabetBar();
+
+  // --- deep link: ?lemma=<Wikidata ID | lemma | sense> ---
+  const params = new URLSearchParams(location.search);
+  const q = params.get('lemma');
+  if (q) jumpToWord(q);     // shows a toast and starts at word 1 if not found
+  else showCard();
+}
+init();
+</script>
+</body>
+</html>

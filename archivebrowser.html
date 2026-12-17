@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>DZA Archive Browser</title>
+<style>
+  html, body {
+    margin: 0; height: 100%;
+    overflow: hidden; overscroll-behavior: none;
+    background: #111; font-family: sans-serif;
+  }
+  #viewer {
+    touch-action: none;
+    height: 100%;
+    display: flex; align-items: center; justify-content: center;
+  }
+  img {
+    max-width: 100%; max-height: 100%;
+    user-select: none; -webkit-user-drag: none;
+  }
+  #counter {
+    position: fixed; top: 10px; left: 50%;
+    transform: translateX(-50%);
+    color: #fff; background: rgba(0,0,0,0.5);
+    padding: 6px 14px; border-radius: 20px;
+    font-size: 13px; white-space: nowrap; z-index: 10;
+    max-width: 94vw; overflow: hidden; text-overflow: ellipsis;
+  }
+  #toast {
+    position: fixed; bottom: 90px; left: 50%;
+    transform: translateX(-50%);
+    background: rgba(109,74,255,0.9); color: #fff;
+    padding: 8px 18px; border-radius: 20px;
+    font-size: 14px; opacity: 0; transition: opacity 0.3s;
+    pointer-events: none; z-index: 30;
+  }
+  #navbar {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    background: rgba(20,20,20,0.95); color: #fff;
+    padding: 16px;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    display: flex; gap: 8px; align-items: center;
+    transform: translateY(110%);
+    transition: transform 0.3s ease; z-index: 20;
+  }
+  #navbar.open { transform: translateY(0); }
+  #navbar input {
+    flex: 2; min-width: 0;
+    padding: 10px; font-size: 18px;
+    border-radius: 6px; border: none;
+    background: #333; color: #fff;
+    -webkit-user-select: text;
+  }
+  #navbar button {
+    padding: 10px 14px; font-size: 18px;
+    border: none; border-radius: 6px;
+    background: #6d4aff; color: #fff;
+    white-space: nowrap;
+  }
+  #section-panel {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    background: rgba(20,20,20,0.97); color: #fff;
+    padding: 12px;
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+    display: none;
+    flex-wrap: wrap; gap: 6px;
+    max-height: 40vh; overflow-y: auto;
+    z-index: 25;
+  }
+  #section-panel.open { display: flex; }
+  #section-panel button {
+    flex: 1 1 40%;
+    padding: 12px 10px;
+    font-size: 16px;
+    border: none; border-radius: 6px;
+    background: #333; color: #fff;
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  #section-panel button span.range {
+    font-size: 12px; opacity: 0.7;
+  }
+  #section-panel button:active { background: #6d4aff; }
+</style>
+</head>
+<body>
+
+<div id="counter">DZA …</div>
+<div id="toast"></div>
+
+<div id="viewer">
+  <img id="card-image" alt="Attestation card (DZA)">
+</div>
+
+<div id="navbar">
+  <button id="prev-card">◀</button>
+  <input id="search-input" type="number" inputmode="numeric" placeholder="Card number (DZA)">
+  <button id="go-btn">Go</button>
+  <button id="section-btn">Sections</button>
+  <button id="next-card">▶</button>
+</div>
+
+<div id="section-panel"></div>
+
+<script>
+// ---------- Archive sections (fixed, no external data) ----------
+// name + inclusive pid range of each archive section
+const SECTIONS = [
+  { name: 'GN',        start: 1000001,  end: 1057706  },
+  { name: 'KN',        start: 11000010, end: 11094560 },
+  { name: 'ON',        start: 11094570, end: 11381530 },
+  { name: 'Vogelsang', start: 11381540, end: 11896340 },
+  { name: 'Main',      start: 20000010, end: 31900510 },
+  { name: 'PN',        start: 40000000, end: 40677960 },
+  { name: 'Mappe',     start: 50000010, end: 50224790 },
+];
+
+let pid = SECTIONS[0].start;   // current card number
+
+// ---------- Image URL calculation for all archive folders ----------
+// pid → zero-padded to 8 digits → block rounded down to a full 5000 →
+// /dza/<first two digits>/<zero-padded block>/<zero-padded pid>.gif
+function imageUrl(pid) {
+  const block = pid - (pid % 5000);
+  const paddedPid   = String(pid).padStart(8, '0');
+  const paddedBlock = String(block).padStart(8, '0');
+  return `https://aaew.bbaw.de/dza/${paddedBlock.substring(0, 2)}/${paddedBlock}/${paddedPid}.gif`;
+}
+
+// ---------- Stepping logic ----------
+// 7-digit numbers step by 1, 8-digit numbers step by 10
+function stepSize(p) {
+  return p < 10000000 ? 1 : 10;
+}
+
+function sectionOf(p) {
+  return SECTIONS.find(s => p >= s.start && p <= s.end);
+}
+
+const img     = document.getElementById('card-image');
+const counter = document.getElementById('counter');
+const navbar  = document.getElementById('navbar');
+const toast   = document.getElementById('toast');
+const sectionPanel = document.getElementById('section-panel');
+
+let toastTimer = null;
+function showToast(text) {
+  toast.textContent = text;
+  toast.style.opacity = 1;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.style.opacity = 0; }, 1600);
+}
+
+function showCard() {
+  img.src = imageUrl(pid);
+  counter.textContent = `DZA ${pid}`;
+  history.replaceState(null, '', `?zettel=${pid}`);
+}
+
+function nextCard() {
+  const sec = sectionOf(pid);
+  const candidate = pid + stepSize(pid);
+  if (sec && candidate <= sec.end) {
+    pid = candidate;                       // stay inside the current section
+  } else {
+    const i = SECTIONS.indexOf(sec);
+    if (i !== -1 && i < SECTIONS.length - 1) {
+      pid = SECTIONS[i + 1].start;         // jump to the next section
+    } else {
+      showToast('End of archive reached');
+      return;
+    }
+  }
+  showCard();
+}
+
+function prevCard() {
+  const sec = sectionOf(pid);
+  const candidate = pid - stepSize(pid);
+  if (sec && candidate >= sec.start) {
+    pid = candidate;                       // stay inside the current section
+  } else {
+    const i = SECTIONS.indexOf(sec);
+    if (i > 0) {
+      pid = SECTIONS[i - 1].end;           // jump to the end of the previous section
+    } else {
+      showToast('Start of archive reached');
+      return;
+    }
+  }
+  showCard();
+}
+
+// ---------- Swipe detection ----------
+const SWIPE_THRESHOLD = 50;
+
+const viewer = document.getElementById('viewer');
+let startX = 0, startY = 0;
+
+viewer.addEventListener('touchstart', (e) => {
+  startX = e.touches[0].clientX;
+  startY = e.touches[0].clientY;
+}, { passive: true });
+
+viewer.addEventListener('touchend', (e) => {
+  const dx = e.changedTouches[0].clientX - startX;
+  const dy = e.changedTouches[0].clientY - startY;
+  if (Math.abs(dx) < SWIPE_THRESHOLD && Math.abs(dy) < SWIPE_THRESHOLD) return;
+
+  if (Math.abs(dx) > Math.abs(dy)) {
+    if (dx < 0) nextCard();                // swipe left = next card
+    else        prevCard();                // swipe right = previous card
+  } else {
+    navbar.classList.toggle('open', dy < 0);
+  }
+}, { passive: true });
+
+// Close navbar by swiping down on it
+navbar.addEventListener('touchstart', (e) => {
+  startX = e.touches[0].clientX;
+  startY = e.touches[0].clientY;
+}, { passive: true });
+navbar.addEventListener('touchend', (e) => {
+  const dy = e.changedTouches[0].clientY - startY;
+  const dx = e.changedTouches[0].clientX - startX;
+  if (dy > SWIPE_THRESHOLD && Math.abs(dx) < SWIPE_THRESHOLD) navbar.classList.remove('open');
+}, { passive: true });
+
+// ---------- Direct search ----------
+function submitSearch() {
+  const wert = parseInt(document.getElementById('search-input').value, 10);
+  if (isNaN(wert)) {
+    showToast('Please enter a card number');
+    return;
+  }
+  if (!sectionOf(wert)) {
+    showToast(`DZA ${wert} is outside the archive ranges`);
+    return;
+  }
+  pid = wert;
+  showCard();
+  navbar.classList.remove('open');
+}
+document.getElementById('go-btn').addEventListener('click', submitSearch);
+document.getElementById('search-input').addEventListener('keydown',
+  (e) => { if (e.key === 'Enter') submitSearch(); });
+
+// ---------- Section panel ----------
+// One button per archive section; tapping it jumps to the section start.
+function buildSectionPanel() {
+  sectionPanel.innerHTML = '';
+  SECTIONS.forEach(s => {
+    const btn = document.createElement('button');
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = s.name;
+    const rangeSpan = document.createElement('span');
+    rangeSpan.className = 'range';
+    rangeSpan.textContent = `${s.start}–${s.end}`;
+    btn.appendChild(nameSpan);
+    btn.appendChild(rangeSpan);
+    btn.addEventListener('click', () => {
+      pid = s.start;
+      showCard();
+      sectionPanel.classList.remove('open');
+    });
+    sectionPanel.appendChild(btn);
+  });
+}
+
+document.getElementById('section-btn').addEventListener('click', () => {
+  sectionPanel.classList.toggle('open');
+});
+
+// ---------- Button navigation ----------
+document.getElementById('prev-card').addEventListener('click', prevCard);
+document.getElementById('next-card').addEventListener('click', nextCard);
+
+// ---------- Keyboard (desktop testing) ----------
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowRight') nextCard();
+  if (e.key === 'ArrowLeft')  prevCard();
+  if (e.key === 'ArrowUp')    navbar.classList.add('open');
+  if (e.key === 'ArrowDown')  navbar.classList.remove('open');
+  if (e.key === 'Home')       { pid = SECTIONS[0].start; showCard(); }
+  if (e.key === 'End')        { pid = SECTIONS[SECTIONS.length - 1].end; showCard(); }
+});
+
+// ---------- Start ----------
+// --- deep link: ?zettel=<pid> ---
+const params = new URLSearchParams(location.search);
+const z = parseInt(params.get('zettel'), 10);
+if (!isNaN(z) && sectionOf(z)) pid = z;
+
+buildSectionPanel();
+showCard();
+</script>
+</body>
+</html>
